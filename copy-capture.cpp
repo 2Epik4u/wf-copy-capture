@@ -58,8 +58,19 @@ class copy_capture_instance
     wf::option_wrapper_t<int> max_height{"copy-capture/max_height"};
     wf::option_wrapper_t<bool> enable_cursor_capture{"copy-capture/enable_cursor_capture"};
     std::unique_ptr<wf::scene::render_instance_manager_t> instance_manager = nullptr;
-    wlr_ext_foreign_toplevel_handle_v1 *toplevel_handle;
-    wlr_swapchain *swapchain;
+    wlr_ext_foreign_toplevel_handle_v1 *toplevel_handle = nullptr;
+    wlr_swapchain *swapchain = nullptr;
+    wf::wl_listener_wrapper on_toplevel_destroy;
+    wf::signal::connection_t<wf::view_unmapped_signal> on_view_unmapped =
+        [=] (wf::view_unmapped_signal *ev)
+    {
+        if (ev->view == selected_view)
+        {
+            destroy_render_instance_manager();
+            selected_view = nullptr;
+            on_view_unmapped.disconnect();
+        }
+    };
 
   public:
     wf::option_wrapper_t<double> max_fps{"copy-capture/max_fps"};
@@ -260,6 +271,17 @@ class copy_capture_instance
             return nullptr;
         }
 
+        wf::get_core().connect(&on_view_unmapped);
+        on_toplevel_destroy.set_callback([=] (void*)
+        {
+            destroy_render_instance_manager();
+            selected_view   = nullptr;
+            toplevel_handle = nullptr;
+            on_view_unmapped.disconnect();
+            on_toplevel_destroy.disconnect();
+        });
+        on_toplevel_destroy.connect(&toplevel_handle->events.destroy);
+
         ext_image_capture_source_v1_init(&toplevel_source);
 
         wf::geometry_t bbox = selected_view->get_surface_root_node()->get_bounding_box();
@@ -289,14 +311,17 @@ class copy_capture_instance
 
     void deactivate()
     {
-        if (!selected_view)
+        on_view_unmapped.disconnect();
+        on_toplevel_destroy.disconnect();
+        destroy_render_instance_manager();
+
+        if (swapchain)
         {
-            return;
+            swapchain->slots[0].buffer = NULL;
+            wlr_swapchain_destroy(swapchain);
+            swapchain = nullptr;
         }
 
-        destroy_render_instance_manager();
-        swapchain->slots[0].buffer = NULL;
-        wlr_swapchain_destroy(swapchain);
         dst.free();
         toplevel_handle  = nullptr;
         selected_view    = nullptr;
@@ -325,7 +350,10 @@ class copy_capture_plugin : public wf::plugin_interface_t
             auto instance = std::make_unique<copy_capture_instance>();
             auto source   = instance->handle_new_request(data);
 
-            sessions[source] = std::move(instance);
+            if (source)
+            {
+                sessions[source] = std::move(instance);
+            }
         });
         on_new_request.connect(
             &foreign_toplevel_image_capture_source->events.new_request);
@@ -357,12 +385,6 @@ class copy_capture_plugin : public wf::plugin_interface_t
 
     void fini() override
     {
-        for (auto & [source, instance] : sessions)
-        {
-            instance.reset();
-            sessions.erase(source);
-        }
-
         on_new_request.disconnect();
         on_new_session.disconnect();
         sessions.clear();
@@ -384,11 +406,17 @@ static void source_start(struct wlr_ext_image_capture_source_v1 *source, bool wi
         return;
     }
 
-    plugin->sessions[source]->render_cursors = with_cursors;
-    plugin->sessions[source]->destroy_render_instance_manager();
-    plugin->sessions[source]->create_render_instance_manager();
-    plugin->sessions[source]->last_time  = wf::get_current_time();
-    plugin->sessions[source]->frame_fail = false;
+    auto it = plugin->sessions.find(source);
+    if ((it == plugin->sessions.end()) || !it->second)
+    {
+        return;
+    }
+
+    it->second->render_cursors = with_cursors;
+    it->second->destroy_render_instance_manager();
+    it->second->create_render_instance_manager();
+    it->second->last_time  = wf::get_current_time();
+    it->second->frame_fail = false;
 }
 
 static void source_stop(struct wlr_ext_image_capture_source_v1 *source)
@@ -400,62 +428,45 @@ static void source_stop(struct wlr_ext_image_capture_source_v1 *source)
         return;
     }
 
-    plugin->sessions[source].reset();
-    plugin->sessions.erase(source);
+    auto it = plugin->sessions.find(source);
+    if (it != plugin->sessions.end())
+    {
+        it->second.reset();
+        plugin->sessions.erase(it);
+    }
 }
 
 static void source_request_frame(struct wlr_ext_image_capture_source_v1 *source,
     bool schedule_frame)
 {
     plugin = (wf::copy_capture::copy_capture_plugin*)plugin_ptr;
-    if (!plugin || !plugin->sessions[source])
+    if (!plugin)
     {
         return;
     }
 
-    if (plugin->sessions[source]->event_looping)
+    auto it = plugin->sessions.find(source);
+    if ((it == plugin->sessions.end()) || !it->second ||
+        !it->second->session_resource || !it->second->selected_view)
     {
         return;
     }
 
-    plugin->sessions[source]->event_looping = true;
-    auto last_time  = plugin->sessions[source]->last_time;
-    int64_t elapsed = wf::get_current_time() - last_time;
-    auto ms = 1000 / plugin->sessions[source]->max_fps;
-    while (elapsed < ms)
+    it->second->last_time = wf::get_current_time();
+
+    if (!it->second->frame_fail)
     {
-        if (!plugin->sessions[source])
-        {
-            return;
-        }
-
-        wl_event_loop_dispatch(wf::get_core().ev_loop, ms);
-        wl_display_flush_clients(wf::get_core().display);
-        elapsed = wf::get_current_time() - last_time;
-    }
-
-    if ((plugin->sessions.find(source) == plugin->sessions.end()) ||
-        !plugin->sessions[source]->session_resource)
-    {
-        return;
-    }
-
-    plugin->sessions[source]->event_looping = false;
-    plugin->sessions[source]->last_time     = wf::get_current_time();
-
-    if (!plugin->sessions[source]->frame_fail)
-    {
-        plugin->sessions[source]->view_snapshot();
+        it->second->view_snapshot();
     }
 
     wf::region_t damage = wf::region_t{wf::geometry_t{0, 0,
-            double(plugin->sessions[source]->toplevel_source.width),
-            double(plugin->sessions[source]->toplevel_source.height)}};
+            double(it->second->toplevel_source.width),
+            double(it->second->toplevel_source.height)}};
     wlr_ext_image_capture_source_v1_frame_event frame_event
     {
         .damage = damage.to_pixman(),
     };
-    wl_signal_emit_mutable(&plugin->sessions[source]->toplevel_source.events.frame, &frame_event);
+    wl_signal_emit_mutable(&it->second->toplevel_source.events.frame, &frame_event);
 }
 
 static void source_copy_frame(struct wlr_ext_image_capture_source_v1 *source,
@@ -468,20 +479,26 @@ static void source_copy_frame(struct wlr_ext_image_capture_source_v1 *source,
         return;
     }
 
-    auto buffer = plugin->sessions[source]->dst.get_buffer();
+    auto it = plugin->sessions.find(source);
+    if ((it == plugin->sessions.end()) || !it->second)
+    {
+        return;
+    }
+
+    auto buffer = it->second->dst.get_buffer();
     if (!wlr_ext_image_copy_capture_frame_v1_copy_buffer(frame, buffer,
         wf::get_core().renderer))
     {
         LOGD("Failed to copy view buffer to client frame buffer!");
 
-        plugin->sessions[source]->frame_fail = true;
+        it->second->frame_fail = true;
         return;
     }
 
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     wlr_ext_image_copy_capture_frame_v1_ready(frame, WL_OUTPUT_TRANSFORM_NORMAL, &ts);
-    plugin->sessions[source]->frame_fail = false;
+    it->second->frame_fail = false;
 }
 
 static const struct wlr_ext_image_capture_source_v1_interface source_impl = {
